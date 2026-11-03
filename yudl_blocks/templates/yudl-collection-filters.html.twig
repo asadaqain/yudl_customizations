@@ -1,0 +1,77 @@
+{#
+/**
+ * @file
+ * Filter dropdowns, active filter chips and result count for the
+ * collection search.
+ *
+ * Available variables:
+ * - groups: Facet groups, each with label, active (count of active values),
+ *   items (label, count, url) and more (values beyond the first 15).
+ * - year: The year range, or NULL. Has label, min, max, from, to, active and
+ *   url (with __min__ and __max__ placeholders for the chosen range).
+ * - chips: Active filters, each with label, value and url (to remove it).
+ * - clear_url: URL that removes every filter, when any are active.
+ * - count: "Showing 1–48 of N" text.
+ *
+ * Sort controls are moved into [data-collection-sort] by collection.js.
+ */
+#}
+{% set has_filters = groups or year %}
+<div class="collection-toolbar">
+  {% if has_filters %}
+    <div class="collection-refine" data-collection-refine>
+      <span class="collection-refine__label">{{ 'Filter'|t }}</span>
+      {% if year %}
+        <details class="collection-refine__group{{ year.active ? ' is-active' }}">
+          <summary>
+            {{ year.label }}
+            {% if year.active %}<span class="collection-refine__count">1</span>{% endif %}
+          </summary>
+          <div class="collection-refine__panel collection-refine__year" data-collection-year data-url="{{ year.url }}">
+            <label>{{ 'From'|t }} <input type="number" data-year-from min="{{ year.min }}" max="{{ year.max }}" value="{{ year.from }}"></label>
+            <label>{{ 'To'|t }} <input type="number" data-year-to min="{{ year.min }}" max="{{ year.max }}" value="{{ year.to }}"></label>
+            <button type="button" data-year-apply>{{ 'Apply'|t }}</button>
+            <p>{{ 'Items range from @min to @max.'|t({'@min': year.min, '@max': year.max}) }}</p>
+          </div>
+        </details>
+      {% endif %}
+      {% for group in groups %}
+        <details class="collection-refine__group{{ group.active ? ' is-active' }}">
+          <summary>
+            {{ group.label }}
+            {% if group.active %}<span class="collection-refine__count">{{ group.active }}</span>{% endif %}
+          </summary>
+          <div class="collection-refine__panel">
+            {% if group.items %}
+              <ul>
+                {% for item in group.items %}
+                  <li><a href="{{ item.url }}" rel="nofollow"><span>{{ item.label }}</span><span class="collection-refine__n">{{ item.count }}</span></a></li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+            {% if group.more %}
+              <p class="collection-refine__more">{{ 'Showing the top 15. Search to narrow down the other @more.'|t({'@more': group.more}) }}</p>
+            {% endif %}
+          </div>
+        </details>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="collection-results-count">{{ count }}</p>
+  {% endif %}
+  <div class="collection-sort" data-collection-sort></div>
+</div>
+{% if chips %}
+  <div class="collection-active">
+    {% for chip in chips %}
+      <a class="collection-chip" href="{{ chip.url }}" rel="nofollow">
+        <span class="collection-chip__label">{{ chip.label }}:</span> {{ chip.value }}
+        <span aria-hidden="true">×</span><span class="visually-hidden">{{ 'Remove filter'|t }}</span>
+      </a>
+    {% endfor %}
+    <a class="collection-clear" href="{{ clear_url }}" rel="nofollow">{{ 'Clear all'|t }}</a>
+  </div>
+{% endif %}
+{% if has_filters %}
+  <p class="collection-results-count">{{ count }}</p>
+{% endif %}

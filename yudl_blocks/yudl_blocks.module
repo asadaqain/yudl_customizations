@@ -8,7 +8,9 @@
  */
 
 use Drupal\Core\Routing\RouteMatchInterface;
+use Drupal\Core\Url;
 use Drupal\search_api\Entity\Index;
+use Drupal\search_api\Query\QueryInterface;
 
 /**
  * Implements config_schema_info_alter().
@@ -141,4 +143,334 @@ function yudl_blocks_solr_get_collection_children($collection_node) {
     $result_set['collection_recently_added'] = NULL;
   }
   return $result_set;
+}
+
+/**
+ * Implements hook_theme().
+ */
+function yudl_blocks_theme($existing, $type, $theme, $path) {
+  return [
+    'yudl_collection_filters' => [
+      'variables' => [
+        'groups' => [],
+        'year' => NULL,
+        'chips' => [],
+        'clear_url' => NULL,
+        'count' => '',
+      ],
+    ],
+  ];
+}
+
+/**
+ * Gets a collection's member count and when items were first/last added.
+ *
+ * Uses a single Solr query that returns no documents (numFound plus stats on
+ * ds_created), cached until the index changes.
+ *
+ * @param int $nid
+ *   The collection node ID.
+ *
+ * @return array
+ *   An array with:
+ *   - members: number of members, not counting pages (what browsing the
+ *     collection search lists).
+ *   - first_added: ISO date of the oldest item in the collection, or NULL.
+ *   - last_added: ISO date of the newest item in the collection, or NULL.
+ */
+function yudl_blocks_collection_summary($nid) {
+  $nid = (int) $nid;
+  $cid = 'yudl_blocks:collection_summary:' . $nid;
+  if ($cache = \Drupal::cache()->get($cid)) {
+    return $cache->data;
+  }
+
+  $summary = ['members' => 0, 'first_added' => NULL, 'last_added' => NULL];
+  $index = Index::load('default_solr_index');
+  if (!$nid || !$index) {
+    return $summary;
+  }
+
+  try {
+    $connector = $index->getServerInstance()->getBackend()->getSolrConnector();
+
+    $members = $connector->getSelectQuery();
+    $members->setQuery('itm_field_member_of:' . $nid);
+    if ($page_tid = yudl_blocks_page_model_tid()) {
+      $members->createFilterQuery('not_pages')->setQuery('-itm_field_model:' . $page_tid);
+    }
+    $members->setRows(0);
+    $summary['members'] = $connector->execute($members)->getNumFound();
+
+    $dates = $connector->getSelectQuery();
+    $dates->setQuery('itm_field_ancestors:' . $nid);
+    $dates->setRows(0);
+    $dates->getStats()->createField('ds_created');
+    $stats = $connector->execute($dates)->getStats()->getResult('ds_created');
+    if ($stats) {
+      $summary['first_added'] = $stats->getMin();
+      $summary['last_added'] = $stats->getMax();
+    }
+  }
+  catch (\Exception $e) {
+    \Drupal::logger('yudl_blocks')->warning('Collection summary for node @nid failed: @message', [
+      '@nid' => $nid,
+      '@message' => $e->getMessage(),
+    ]);
+    return $summary;
+  }
+
+  \Drupal::cache()->set($cid, $summary, \Drupal::time()->getRequestTime() + 3600, [
+    'node:' . $nid,
+    'search_api_list:default_solr_index',
+  ]);
+  return $summary;
+}
+
+/**
+ * Implements hook_preprocess_HOOK() for views_view.
+ *
+ * Adds the filter dropdowns (the collection_* facets on this block's facet
+ * source), the active filter chips, and the result count under the
+ * collection search form.
+ */
+function yudl_blocks_preprocess_views_view(&$variables) {
+  $view = $variables['view'];
+  if ($view->id() !== 'collection_search' || $view->current_display !== 'block_1') {
+    return;
+  }
+
+  $total = (int) $view->total_rows;
+  $per_page = $view->pager ? (int) $view->pager->getItemsPerPage() : 0;
+  $start = $per_page ? $view->pager->getCurrentPage() * $per_page + 1 : 1;
+  $end = $per_page ? min($start + $per_page - 1, $total) : $total;
+  $count = $total
+    ? t('Showing @start–@end of @total', [
+      '@start' => number_format($start),
+      '@end' => number_format($end),
+      '@total' => number_format($total),
+    ])
+    : t('No items match these filters');
+
+  $filters = [
+    '#theme' => 'yudl_collection_filters',
+    '#count' => $count,
+    '#cache' => ['contexts' => ['url.query_args']],
+  ];
+  yudl_blocks_collection_filters($filters);
+
+  $variables['exposed'] = [
+    'form' => $variables['exposed'],
+    'yudl_collection_filters' => $filters,
+  ];
+}
+
+/**
+ * Implements hook_search_api_query_alter().
+ *
+ * Pages are indexed as members of their nearest collection (yudl_search's
+ * member_of_collection processor) so a collection search matches their
+ * extracted text. When browsing a collection without search terms, leave
+ * them out so the grid lists the books, not every page.
+ */
+function yudl_blocks_search_api_query_alter(QueryInterface $query) {
+  if ($query->getSearchId() !== 'views_block:collection_search__block_1') {
+    return;
+  }
+
+  $keys = $query->getKeys();
+  if (is_array($keys)) {
+    $keys = array_filter($keys, fn($key) => !is_string($key) || $key[0] !== '#', ARRAY_FILTER_USE_KEY);
+  }
+  $searching = is_array($keys) ? (bool) array_filter($keys) : trim((string) $keys) !== '';
+
+  if (!$searching && ($page_tid = yudl_blocks_page_model_tid())) {
+    $query->addCondition('field_model', $page_tid, '<>');
+  }
+}
+
+/**
+ * Returns the term ID of the "Page" Islandora model, or NULL.
+ */
+function yudl_blocks_page_model_tid() {
+  $tid = &drupal_static(__FUNCTION__);
+  if (!isset($tid)) {
+    $ids = \Drupal::entityQuery('taxonomy_term')
+      ->accessCheck(FALSE)
+      ->condition('vid', 'islandora_models')
+      ->condition('name', 'Page')
+      ->range(0, 1)
+      ->execute();
+    $tid = $ids ? (int) reset($ids) : 0;
+  }
+  return $tid ?: NULL;
+}
+
+/**
+ * Implements hook_form_FORM_ID_alter() for views_exposed_form.
+ *
+ * Keeps the active collection filters (f[]) when the collection search is
+ * submitted or re-sorted.
+ */
+function yudl_blocks_form_views_exposed_form_alter(&$form, $form_state, $form_id) {
+  if (($form['#id'] ?? '') !== 'views-exposed-form-collection-search-block-1') {
+    return;
+  }
+  $form['#cache']['contexts'][] = 'url.query_args:f';
+  $active = array_values(array_filter((array) (\Drupal::request()->query->all()['f'] ?? []), 'is_string'));
+  foreach ($active as $i => $value) {
+    $form['yudl_f_' . $i] = [
+      '#type' => 'hidden',
+      '#name' => 'f[' . $i . ']',
+      '#value' => $value,
+    ];
+  }
+}
+
+/**
+ * Fills the filter dropdowns, year range and active chips.
+ *
+ * The facets live on the collection_search block_1 facet source and share
+ * names and URL aliases with the site search facets, so a filtered
+ * collection URL reads the same as a site search one (?f[0]=subjects:Cats).
+ *
+ * @param array $filters
+ *   The yudl_collection_filters render array to fill.
+ */
+function yudl_blocks_collection_filters(array &$filters) {
+  if (!\Drupal::hasService('facets.manager')) {
+    return;
+  }
+
+  // Same order as the facet blocks on the site search.
+  $order = [
+    'collection_year',
+    'collection_contributor',
+    'collection_genre',
+    'collection_language',
+    'collection_locations',
+    'collection_resource_type',
+    'collection_subjects',
+    'collection_rights',
+  ];
+
+  $facet_manager = \Drupal::service('facets.manager');
+  $facets = $facet_manager->getFacetsByFacetSourceId('search_api:views_block__collection_search__block_1');
+  $by_id = [];
+  foreach ($facets as $facet) {
+    $by_id[$facet->id()] = $facet;
+  }
+
+  // Current f[] values, and the rest of the query without f[] and paging.
+  $query = \Drupal::request()->query->all();
+  $active = array_values(array_filter((array) ($query['f'] ?? []), 'is_string'));
+  unset($query['f'], $query['page']);
+  $url_with = function (array $values) use ($query) {
+    $q = $query;
+    if ($values) {
+      $q['f'] = array_values($values);
+    }
+    return Url::fromRoute('<current>', [], ['query' => $q])->toString();
+  };
+
+  $labels = [];
+  $display = [];
+  foreach ($order as $id) {
+    if (empty($by_id[$id])) {
+      continue;
+    }
+    // build() runs the build-stage processors too, which set each result's
+    // URL and display value (e.g. term names for Locations).
+    $facet = $by_id[$id];
+    $facet_manager->build($facet);
+    $alias = $facet->getUrlAlias();
+    $labels[$alias] = $facet->getName();
+    $results = $facet->getResults();
+
+    if ($id === 'collection_year') {
+      $years = [];
+      foreach ($results as $result) {
+        if ((int) $result->getRawValue() > 0) {
+          $years[] = (int) $result->getRawValue();
+        }
+      }
+      $selected = NULL;
+      $others = [];
+      foreach ($active as $value) {
+        if (strpos($value, $alias . ':') === 0) {
+          if (preg_match('/min:(-?\d+),max:(-?\d+)/', $value, $m)) {
+            $selected = [(int) $m[1], (int) $m[2]];
+          }
+        }
+        else {
+          $others[] = $value;
+        }
+      }
+      if ($selected || count(array_unique($years)) > 1) {
+        $min = $years ? min($years) : $selected[0];
+        $max = $years ? max($years) : $selected[1];
+        $filters['#year'] = [
+          'label' => $facet->getName(),
+          'min' => $min,
+          'max' => $max,
+          'from' => $selected ? $selected[0] : $min,
+          'to' => $selected ? $selected[1] : $max,
+          'active' => (bool) $selected,
+          'url' => $url_with(array_merge($others, [$alias . ':(min:__min__,max:__max__)'])),
+        ];
+      }
+      continue;
+    }
+
+    $items = [];
+    $active_here = 0;
+    foreach ($results as $result) {
+      $display[$alias . ':' . $result->getRawValue()] = $result->getDisplayValue();
+      if ($result->isActive()) {
+        $active_here++;
+        continue;
+      }
+      $items[] = [
+        'label' => $result->getDisplayValue(),
+        'count' => number_format((int) $result->getCount()),
+        'url' => $result->getUrl() ? $result->getUrl()->toString() : '',
+      ];
+    }
+    if (count($items) + $active_here >= 2 || $active_here) {
+      $filters['#groups'][] = [
+        'label' => $facet->getName(),
+        'active' => $active_here,
+        'items' => array_slice($items, 0, 15),
+        'more' => max(0, count($items) - 15),
+      ];
+    }
+  }
+
+  foreach ($active as $i => $value) {
+    [$alias, $raw] = array_pad(explode(':', $value, 2), 2, '');
+    if (!isset($labels[$alias])) {
+      continue;
+    }
+    if (preg_match('/^\(min:(-?\d+),max:(-?\d+)\)$/', $raw, $m)) {
+      $raw = $m[1] === $m[2] ? $m[1] : $m[1] . '–' . $m[2];
+    }
+    $label = $display[$value] ?? NULL;
+    // With no matching items the facets return no results to take the label
+    // from. Term-based facets (Locations, Rights) store term IDs, so look the
+    // name up rather than showing the ID.
+    if ($label === NULL && ctype_digit($raw)) {
+      $term = \Drupal::entityTypeManager()->getStorage('taxonomy_term')->load($raw);
+      $label = $term ? \Drupal::service('entity.repository')->getTranslationFromContext($term)->label() : NULL;
+    }
+    $rest = $active;
+    unset($rest[$i]);
+    $filters['#chips'][] = [
+      'label' => $labels[$alias],
+      'value' => $label ?? $raw,
+      'url' => $url_with($rest),
+    ];
+  }
+  if (!empty($filters['#chips'])) {
+    $filters['#clear_url'] = $url_with([]);
+  }
 }
